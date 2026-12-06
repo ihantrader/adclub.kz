@@ -1424,6 +1424,47 @@ describe("subscriptions through the stores (PostgreSQL + Redis + worker + local 
       expect(await hasAccess(who)).toBe(true);
     });
 
+    it("a purchase the store refuses is skipped and stamped: the other overdue purchases are still reconciled", async () => {
+      await settings.set({ store_lag_tolerance_hours: 48 });
+      const broken = await customer();
+      const fine = await customer();
+      const brokenOtid = newOtid();
+      const fineOtid = newOtid();
+      const term = Date.now() + 30 * DAY;
+      for (const [who, otid] of [
+        [broken, brokenOtid],
+        [fine, fineOtid],
+      ] as const) {
+        stores.apple.set(otid, { status: 1, account: who.accountId, expires: term });
+        await ok(syncApple(who, appleTransaction(otid, who.accountId, term)), (body) => body);
+      }
+      await db.query("UPDATE subscription SET current_period_end = now() - interval '1 hour'");
+      // The broken one is looked at first (older look), and Apple now answers
+      // for it from an environment this server doesn't accept.
+      await db.query(
+        "UPDATE store_purchase SET last_sync_at = now() - interval '3 hours' WHERE provider_ref = $1",
+        [`apple:${brokenOtid}`],
+      );
+      await db.query(
+        "UPDATE store_purchase SET last_sync_at = now() - interval '2 hours' WHERE provider_ref = $1",
+        [`apple:${fineOtid}`],
+      );
+      stores.apple.get(brokenOtid)!.environment = "Production";
+      const renewedTo = Date.now() + 29 * DAY;
+      stores.apple.set(fineOtid, { status: 1, account: fine.accountId, expires: renewedTo });
+      const run = await storesOf().reconcile();
+      expect(run.failed).toBe(0);
+      expect((await subscriptionOf(fine))!).toMatchObject({
+        status: "active",
+        current_period_end: new Date(renewedTo),
+      });
+      const stamped = await db.query<{ recent: boolean }>(
+        "SELECT last_sync_at > now() - interval '1 minute' AS recent FROM store_purchase WHERE provider_ref = $1",
+        [`apple:${brokenOtid}`],
+      );
+      expect(stamped.rows[0]!.recent).toBe(true);
+    });
+
     it("Google, steps 1, 4–7: bought, the grace and its push, paid before the reminder, on hold, bought again", async () => {
       const of = await anOffer();
       await settings.set({ user_billing_reminder_days: 3 });

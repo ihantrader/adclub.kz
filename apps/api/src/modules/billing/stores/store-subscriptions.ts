@@ -577,19 +577,37 @@ export class StoreSubscriptions {
       try {
         const rows = await this.due(platform, batch);
         for (const row of rows) {
-          const word = await this.purchaseState(row);
-          asked += 1;
-          await this.database.db.transaction(async (tx) => {
-            if (word) {
-              await this.deliver(tx, word, true);
-            } else {
-              await tx
+          // One purchase the store refuses (a dead token, an environment no
+          // longer accepted, a broken signature) must not end the store's run:
+          // it would come first again every hour (`lastSyncAt NULLS FIRST`)
+          // and keep every other overdue purchase of the store unreconciled.
+          // Only an unreachable store ends its part of the run.
+          try {
+            const word = await this.purchaseState(row);
+            asked += 1;
+            await this.database.db.transaction(async (tx) => {
+              if (word) {
+                await this.deliver(tx, word, true);
+              } else {
+                await tx
+                  .update(storePurchase)
+                  .set({ lastSyncAt: new Date() })
+                  .where(eq(storePurchase.providerRef, row.providerRef));
+              }
+            });
+            await this.events.applyPurchase("store", row.providerRef);
+          } catch (error) {
+            if (error instanceof StoreUnavailableError) throw error;
+            this.logger.error(
+              `Store reconciliation skipped a purchase platform=${platform}: ${(error as Error).message}`,
+            );
+            if (error instanceof StorePurchaseRefusedError) {
+              await this.database.db
                 .update(storePurchase)
                 .set({ lastSyncAt: new Date() })
                 .where(eq(storePurchase.providerRef, row.providerRef));
             }
-          });
-          await this.events.applyPurchase("store", row.providerRef);
+          }
         }
       } catch (error) {
         failed += 1;
